@@ -127,6 +127,12 @@ float soil = 0;
 float ph = 0;
 int gasPPM = 0;
 
+// ===== MQ135 CALIBRATION =====
+#define MQ135_ADC_CLEAN 12843
+#define MQ135_ADC_MAX 32767
+#define MQ135_PPM_MIN 0
+#define MQ135_PPM_MAX 100
+
 // WiFi config
 enum WiFiState {
   WIFI_DISCONNECTED,
@@ -276,9 +282,19 @@ void buzzerBeep(uint8_t count, uint16_t onMs = 120, uint16_t offMs = 120) {
 }
 
 int bacaAsapPPM() {
-  int16_t adcValue = ads.readADC_SingleEnded(0);
-  int ppm = 1 + (adcValue * 99) / 32767;
-  return constrain(ppm, 1, 100);
+  int adc = ads.readADC_SingleEnded(0);
+
+  // proteksi batas
+  if (adc < MQ135_ADC_CLEAN) adc = MQ135_ADC_CLEAN;
+  if (adc > MQ135_ADC_MAX) adc = MQ135_ADC_MAX;
+
+  // mapping linier dari udara bersih ke gas pekat
+  int ppm = map(
+    adc,
+    MQ135_ADC_CLEAN, MQ135_ADC_MAX,
+    MQ135_PPM_MIN, MQ135_PPM_MAX);
+
+  return constrain(ppm, MQ135_PPM_MIN, MQ135_PPM_MAX);
 }
 
 float bacaSoilMoisture() {
@@ -538,7 +554,6 @@ bool fetchButtonStart(int &value) {
   String payload = http.getString();
   http.end();
 
-  // cari "button_start":0 atau 1
   int idx = payload.indexOf("\"button_start\":");
   if (idx < 0) return false;
 
@@ -552,7 +567,7 @@ void resetRemoteButtonStart() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   HTTPClient http;
-  http.begin(API_CONSUME_AKSI);  // endpoint reset button_start = 0
+  http.begin(API_CONSUME_AKSI);
   http.POST("");
   http.end();
 
@@ -578,16 +593,13 @@ void TaskLoadcell(void *pv) {
       connectCount = 0;
     }
 
-    // ==== STATE MACHINE LOAD CELL ====
     if (connectCount >= 2) {
       loadcellState = LC_CONNECTED;
     } else if (disconnectCount >= LC_DISCONNECT_COUNT) {
       loadcellState = LC_DISCONNECTED;
     }
 
-    // sinkron boolean lama (LCD dll)
     loadcellConnected = (loadcellState == LC_CONNECTED);
-
     prevLoadcellConnected = loadcellConnected;
 
     if (pendingTare && loadcellConnected) {
@@ -606,8 +618,6 @@ void TaskLoadcell(void *pv) {
       }
     } else weightKg = 0;
 
-    // ===== FAIL-SAFE STARTUP =====
-    // Jika sudah >3 detik sejak boot dan belum pernah CONNECTED
     if (loadcellState == LC_UNKNOWN && millis() - loadcellStartupTime > 3000) {
       loadcellState = LC_DISCONNECTED;
     }
@@ -892,7 +902,7 @@ void TaskRemoteControl(void *pv) {
       if (cmd == 1 && !lastCmdProcessed) {
 
         requestedState = !machineStateShadow;
-        machineStateShadow = requestedState;  // 🔴 KUNCI
+        machineStateShadow = requestedState;
         pendingCommand = CMD_REMOTE;
         lastCmdProcessed = true;
 
