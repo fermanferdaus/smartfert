@@ -6,6 +6,11 @@ import {
   RefreshCw,
   Package,
   Scale,
+  Thermometer,
+  Droplets,
+  FlaskConical,
+  Wind,
+  Leaf,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -22,6 +27,12 @@ export default function SmartFert() {
   const [statusPencacah, setStatusPencacah] = useState(0);
   const [rpm, setRpm] = useState(0);
   const [isOn, setIsOn] = useState(false);
+
+  const [ph, setPh] = useState(0);
+  const [gas, setGas] = useState(0);
+  const [suhu, setSuhu] = useState(0);
+  const [kelembaban, setKelembaban] = useState(0);
+  const [kematangan, setKematangan] = useState("Mentah");
 
   // ================= LOADCELL =================
   const [chartData, setChartData] = useState<any[]>([]);
@@ -46,11 +57,13 @@ export default function SmartFert() {
     fetchToday();
     fetchTotalMonth();
     fetchLastWeight();
+    fetchSensor();
 
     const interval = setInterval(() => {
       fetchStatus();
       fetchRPM();
       fetchLastWeight();
+      fetchSensor();
     }, 500);
 
     return () => clearInterval(interval);
@@ -85,17 +98,24 @@ export default function SmartFert() {
     setRpm(data.rpm);
   };
 
+  const fetchSensor = async () => {
+    const res = await fetch(`${API}/data`);
+    const data = await res.json();
+
+    setPh(data.ph);
+    setGas(data.gas);
+    setSuhu(data.suhu);
+    setKelembaban(data.kelembaban);
+    setKematangan(data.kematangan);
+  };
+
   // ================= KONTROL =================
   const togglePencacah = async () => {
-    const nextState = isOn ? 0 : 1;
-
     await fetch(`${API}/aksi/button`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ button_start: nextState }),
+      body: JSON.stringify({ button_start: 1 }), // 🔴 SELALU 1
     });
-
-    setIsOn(!isOn);
   };
 
   // ================= LOADCELL =================
@@ -177,7 +197,11 @@ export default function SmartFert() {
   return (
     <MainLayout title="Monitoring Mesin Pencacah">
       {/* ================= STATUS ================= */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-4 mt-6 sm:mt-9">
+      <h3 className="text-sm font-semibold text-gray-500 mt-8 mb-3">
+        Status & Performa Mesin
+      </h3>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
         <Card
           title="Status Load Cell"
           value={statusLoadcell ? "Terhubung" : "Tidak Terhubung"}
@@ -190,10 +214,43 @@ export default function SmartFert() {
           icon={<Settings size={22} />}
         />
 
-        <Card title="Kecepatan" 
-          value={`${rpm} rpm`} 
-          icon={<Gauge size={22} />} 
+        <Card
+          title="Kecepatan"
+          value={`${rpm} rpm`}
+          icon={<Gauge size={22} />}
         />
+      </div>
+      <h3 className="text-sm font-semibold text-gray-500 mt-5 mb-3">
+        Data Produksi
+      </h3>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 mb-3">
+        <Card
+          title="pH"
+          value={ph.toFixed(1)}
+          icon={<FlaskConical size={22} />}
+        />
+
+        <Card
+          title="Kadar Gas"
+          value={`${gas} ppm`}
+          icon={<Wind size={22} />}
+        />
+
+        <Card
+          title="Suhu"
+          value={`${suhu} °C`}
+          icon={<Thermometer size={22} />}
+        />
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 mb-6">
+        <Card
+          title="Kelembaban"
+          value={`${kelembaban} %`}
+          icon={<Droplets size={22} />}
+        />
+
+        <Card title="Kematangan" value={kematangan} icon={<Leaf size={22} />} />
 
         <Card
           title="Berat Terakhir"

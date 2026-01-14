@@ -24,10 +24,9 @@ const updateButtonStart = async (req, res) => {
       });
     }
 
-    await db.query(
-      "UPDATE tb_aksi SET button_start=? WHERE id=1",
-      [button_start]
-    );
+    await db.query("UPDATE tb_aksi SET button_start=? WHERE id=1", [
+      button_start,
+    ]);
 
     res.json({ success: true, button_start });
   } catch (err) {
@@ -50,10 +49,9 @@ const updateStatusPencacah = async (req, res) => {
       });
     }
 
-    await db.query(
-      "UPDATE tb_aksi SET status_pencacah=? WHERE id=1",
-      [status_pencacah]
-    );
+    await db.query("UPDATE tb_aksi SET status_pencacah=? WHERE id=1", [
+      status_pencacah,
+    ]);
 
     res.json({ success: true, status_pencacah });
   } catch (err) {
@@ -76,10 +74,9 @@ const updateStatusLoadcell = async (req, res) => {
       });
     }
 
-    await db.query(
-      "UPDATE tb_aksi SET status_loadcell=? WHERE id=1",
-      [status_loadcell]
-    );
+    await db.query("UPDATE tb_aksi SET status_loadcell=? WHERE id=1", [
+      status_loadcell,
+    ]);
 
     res.json({ success: true, status_loadcell });
   } catch (err) {
@@ -91,9 +88,19 @@ const updateStatusLoadcell = async (req, res) => {
   }
 };
 
+const consumeButtonStart = async (req, res) => {
+  try {
+    await db.query("UPDATE tb_aksi SET button_start = 0 WHERE id = 1");
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false });
+  }
+};
+
 module.exports = {
   getAksi,
   updateButtonStart,
   updateStatusPencacah,
   updateStatusLoadcell,
+  consumeButtonStart,
 };

@@ -2,6 +2,8 @@
 #include "HX711.h"
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <Adafruit_ADS1X15.h>
+#include <max6675.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -18,6 +20,9 @@
 #define BTN_2 11
 #define RELAY_PIN 17
 #define BUZZER_PIN 5
+#define THERMO_SCK 7
+#define THERMO_CS 6
+#define THERMO_SO 1
 
 // ================= OBJECT =================
 HX711 scale;
@@ -25,6 +30,8 @@ LiquidCrystal_I2C lcd(0x27, 20, 4);
 Preferences prefs;
 ConfigPortal wifiPortal;
 WiFiConfig wifiCfg;
+Adafruit_ADS1115 ads;
+MAX6675 thermocouple(THERMO_SCK, THERMO_CS, THERMO_SO);
 
 // ================= MODE =================
 enum SystemMode {
@@ -44,22 +51,47 @@ float rpm = 0.0;
 bool loadcellConnected = false;
 bool prevLoadcellConnected = false;
 bool pendingTare = false;
-bool lastMachineStateLocal = false;
 
 float calibrationFactor = 30.65647;
+
+bool startupStatusSent = false;
+
 const uint8_t pulsesPerRev = 1;
+volatile uint32_t lastHallTimeUs = 0;
+#define HALL_DEBOUNCE_US 10000
+
+uint8_t lcdPage = 0;
+uint32_t lastLCDSwitch = 0;
+
+volatile bool machineStateShadow = false;
 
 // loadcell detect
 #define RAW_VARIATION_THRESHOLD 80
 #define RAW_SAMPLE_COUNT 6
-#define LC_DEBOUNCE_COUNT 3
 #define LC_DISCONNECT_COUNT 10
-
-uint8_t lcStableCount = 0;
-bool lastDetectedState = false;
 
 uint8_t connectCount = 0;
 uint8_t disconnectCount = 0;
+
+enum LoadcellState {
+  LC_UNKNOWN,
+  LC_CONNECTED,
+  LC_DISCONNECTED
+};
+
+volatile LoadcellState loadcellState = LC_UNKNOWN;
+LoadcellState lastSentLoadcellState = LC_UNKNOWN;
+
+uint32_t loadcellStartupTime = 0;
+
+enum CommandSource {
+  CMD_NONE,
+  CMD_REMOTE,
+  CMD_BUTTON
+};
+
+volatile CommandSource pendingCommand = CMD_NONE;
+volatile bool requestedState = false;
 
 // buzzer
 enum BuzzerPattern {
@@ -85,11 +117,15 @@ bool btn2LastState = HIGH;
 volatile bool sendWeightRequest = false;
 float weightToSend = 0;
 
-bool lastLoadcellStatus = false;
 bool lastMachineStatus = false;
 
-int lastButtonStart = -1;
 bool startupSyncDone = false;
+
+// ===== DATA SENSOR =====
+float suhu = 0;
+float soil = 0;
+float ph = 0;
+int gasPPM = 0;
 
 // WiFi config
 enum WiFiState {
@@ -103,13 +139,19 @@ volatile WiFiState wifiState = WIFI_DISCONNECTED;
 // Konfigurasi API
 const char *API_URL = "https://api.smartfert.stegoiot.id/api/loadcell";
 const char *API_RPM_URL = "https://api.smartfert.stegoiot.id/api/data/rpm";
+const char *API_DATA_SENSOR = "https://api.smartfert.stegoiot.id/api/data";
 const char *API_STATUS_PENCACAH = "https://api.smartfert.stegoiot.id/api/aksi/status-pencacah";
 const char *API_STATUS_LOADCELL = "https://api.smartfert.stegoiot.id/api/aksi/status-loadcell";
 const char *API_GET_AKSI = "https://api.smartfert.stegoiot.id/api/aksi";
+const char *API_CONSUME_AKSI = "https://api.smartfert.stegoiot.id/api/aksi/consume";
 
 // ================= ISR =================
 void IRAM_ATTR hallISR() {
-  hallPulses++;
+  uint32_t now = micros();
+  if (now - lastHallTimeUs > HALL_DEBOUNCE_US) {
+    hallPulses++;
+    lastHallTimeUs = now;
+  }
 }
 
 // ================= HX711 =================
@@ -153,11 +195,6 @@ bool detectLoadcellInstant() {
   return abs(maxRaw - minRaw) > RAW_VARIATION_THRESHOLD;
 }
 
-// ================= RPM =================
-float calculateRPM(uint32_t pulses, uint32_t intervalMs) {
-  return (pulses * 60000.0) / (pulsesPerRev * intervalMs);
-}
-
 // Setup Pin
 void setupPinsAndInterrupts() {
   pinMode(HALL_PIN, INPUT_PULLUP);
@@ -182,6 +219,8 @@ void loadPreferences() {
 void initHardware() {
   initHX711();
   initLCD();
+  ads.begin(0x48);
+  ads.setGain(GAIN_ONE);
 }
 
 // Koneksi WiFi + tampilan LCD
@@ -200,19 +239,14 @@ void connectWiFiWithLCD() {
 void forceInitialState() {
   machineOn = false;
   lastMachineStatus = false;
-  lastButtonStart = -1;
+  startupSyncDone = false;
+  loadcellState = LC_UNKNOWN;
+  lastSentLoadcellState = LC_UNKNOWN;
+  loadcellStartupTime = millis();
 
-  // sinkron edge detector tombol
   btn2LastState = digitalRead(BTN_2);
 
-  // kirim status awal ke server
-  sendStatusToAPI(
-    API_STATUS_PENCACAH,
-    "status_pencacah",
-    0);
-
-  Serial.println("Startup: mesin dipaksa OFF dan status dikirim");
-  startupSyncDone = true;
+  Serial.println("Startup: mesin dipaksa OFF");
 }
 
 // Buat semua task FreeRTOS
@@ -225,7 +259,8 @@ void createTasks() {
   xTaskCreatePinnedToCore(TaskSendBerat, "API", 4096, NULL, 1, NULL, 1);
   xTaskCreatePinnedToCore(TaskSendRPM, "SendRPM", 4096, NULL, 1, NULL, 1);
   xTaskCreatePinnedToCore(TaskSendStatus, "SendStatus", 4096, NULL, 1, NULL, 1);
-  xTaskCreatePinnedToCore(TaskRemoteControl, "RemoteControl", 4096, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(TaskSendSensor, "SendSensor", 4096, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(TaskRemoteControl, "RemoteControl", 12288, NULL, 1, NULL, 1);
   xTaskCreatePinnedToCore(TaskBuzzer, "Buzzer", 1024, NULL, 1, NULL, 0);
   xTaskCreatePinnedToCore(TaskWiFiSupervisor, "WiFiSupervisor", 2048, NULL, 1, NULL, 0);
 }
@@ -238,6 +273,59 @@ void buzzerBeep(uint8_t count, uint16_t onMs = 120, uint16_t offMs = 120) {
     digitalWrite(BUZZER_PIN, LOW);
     if (i < count - 1) vTaskDelay(pdMS_TO_TICKS(offMs));
   }
+}
+
+int bacaAsapPPM() {
+  int16_t adcValue = ads.readADC_SingleEnded(0);
+  int ppm = 1 + (adcValue * 99) / 32767;
+  return constrain(ppm, 1, 100);
+}
+
+float bacaSoilMoisture() {
+  int16_t adcValue = ads.readADC_SingleEnded(1);
+  float percent = (32767 - adcValue) * 100.0 / 32767;
+  return constrain(percent, 0, 100);
+}
+
+float bacaPH() {
+  long sum = 0;
+  for (int i = 0; i < 10; i++) {
+    sum += ads.readADC_SingleEnded(3);
+    vTaskDelay(5);
+  }
+  float adcAvg = sum / 10.0;
+  float val = (-0.000434375 * adcAvg) + 7.7851;
+  return constrain(val, 0, 14);
+}
+
+float bacaSuhu() {
+  return thermocouple.readCelsius();
+}
+
+String cekKematangan() {
+  if (ph >= 5 && ph <= 6 && gasPPM > 50 && suhu > 45 && soil >= 60 && soil <= 70) {
+    return "MENTAH";
+  }
+
+  if (ph >= 6 && ph <= 7 && gasPPM >= 10 && gasPPM <= 50 && suhu >= 35 && suhu <= 45 && soil >= 50 && soil <= 60) {
+    return "SETENGAH";
+  }
+
+  if (ph >= 7 && ph <= 9 && gasPPM < 10 && suhu >= 25 && suhu <= 35 && soil >= 40 && soil <= 50) {
+    return "MATANG";
+  }
+
+  return "MENTAH";
+}
+
+int getKematanganValue() {
+  String k = cekKematangan();
+
+  if (k == "MENTAH") return 1;
+  if (k == "SETENGAH") return 2;
+  if (k == "MATANG") return 3;
+
+  return 1;  // default aman
 }
 
 // ================= LCD =================
@@ -269,7 +357,7 @@ void lcdMessageInstant(const char *line1, const char *line2) {
 
 void lcdClearRow(uint8_t row) {
   lcd.setCursor(0, row);
-  lcd.print("                    "); // 20 spasi
+  lcd.print("                    ");  // 20 spasi
 }
 
 void lcdNormal() {
@@ -300,6 +388,31 @@ void lcdCalib(const char *msg) {
   lcd.clear();
   lcd.setCursor(0, 1);
   lcd.print(msg);
+}
+
+void lcdSensorPage() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("pH        :");
+  lcd.print(ph, 2);
+  lcd.setCursor(0, 1);
+  lcd.print("Suhu      :");
+  lcd.print(suhu, 2);
+  lcd.print(" C");
+  lcd.setCursor(0, 2);
+  lcd.print("Kelembaban:");
+  lcd.print(soil, 2);
+  lcd.print(" %");
+  lcd.setCursor(0, 3);
+  lcd.print("Gas       :");
+  lcd.print(gasPPM);
+  lcd.print(" ppm");
+}
+
+void lcdKematanganPage() {
+  lcd.clear();
+  lcdCenterText(1, "KEMATANGAN PUPUK : ");
+  lcdCenterText(2, cekKematangan().c_str());
 }
 
 // ================= CALIBRATION =================
@@ -366,6 +479,33 @@ bool sendRPMToAPI(float rpmValue) {
   return (httpResponseCode >= 200 && httpResponseCode < 300);
 }
 
+bool sendSensorDataToAPI() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  HTTPClient http;
+  http.setTimeout(5000);
+  http.begin(API_DATA_SENSOR);
+  http.addHeader("Content-Type", "application/json");
+
+  int kematanganVal = getKematanganValue();
+
+  String payload = "{";
+  payload += "\"ph\":" + String(ph, 2) + ",";
+  payload += "\"gas\":" + String(gasPPM) + ",";
+  payload += "\"suhu\":" + String(suhu, 2) + ",";
+  payload += "\"kelembaban\":" + String(soil, 2) + ",";
+  payload += "\"kematangan\":" + String(kematanganVal);
+  payload += "}";
+
+  int httpResponseCode = http.POST(payload);
+  http.end();
+
+  Serial.print("Kirim Sensor -> ");
+  Serial.println(httpResponseCode);
+
+  return (httpResponseCode >= 200 && httpResponseCode < 300);
+}
+
 bool sendStatusToAPI(const char *url, const char *key, int value) {
   if (WiFi.status() != WL_CONNECTED) return false;
 
@@ -408,6 +548,17 @@ bool fetchButtonStart(int &value) {
   return (value == 0 || value == 1);
 }
 
+void resetRemoteButtonStart() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  HTTPClient http;
+  http.begin(API_CONSUME_AKSI);  // endpoint reset button_start = 0
+  http.POST("");
+  http.end();
+
+  Serial.println("[STARTUP] button_start dipaksa 0");
+}
+
 // ================= TASK =================
 void TaskLoadcell(void *pv) {
   for (;;) {
@@ -427,14 +578,15 @@ void TaskLoadcell(void *pv) {
       connectCount = 0;
     }
 
-    if (!loadcellConnected && connectCount >= 2) {
-      loadcellConnected = true;
-      pendingTare = true;
+    // ==== STATE MACHINE LOAD CELL ====
+    if (connectCount >= 2) {
+      loadcellState = LC_CONNECTED;
+    } else if (disconnectCount >= LC_DISCONNECT_COUNT) {
+      loadcellState = LC_DISCONNECTED;
     }
 
-    if (loadcellConnected && disconnectCount >= LC_DISCONNECT_COUNT) {
-      loadcellConnected = false;
-    }
+    // sinkron boolean lama (LCD dll)
+    loadcellConnected = (loadcellState == LC_CONNECTED);
 
     prevLoadcellConnected = loadcellConnected;
 
@@ -454,26 +606,31 @@ void TaskLoadcell(void *pv) {
       }
     } else weightKg = 0;
 
+    // ===== FAIL-SAFE STARTUP =====
+    // Jika sudah >3 detik sejak boot dan belum pernah CONNECTED
+    if (loadcellState == LC_UNKNOWN && millis() - loadcellStartupTime > 3000) {
+      loadcellState = LC_DISCONNECTED;
+    }
+
     vTaskDelay(pdMS_TO_TICKS(200));
   }
 }
 
 void TaskRPM(void *pv) {
-  uint32_t lastTime = millis();
-  for (;;) {
-    vTaskDelay(pdMS_TO_TICKS(1000));
+  const TickType_t interval = pdMS_TO_TICKS(1000);
+  uint32_t pulses;
 
-    uint32_t now = millis();
-    uint32_t elapsed = now - lastTime;
+  for (;;) {
+    vTaskDelay(interval);
 
     noInterrupts();
-    uint32_t pulses = hallPulses;
+    pulses = hallPulses;
     hallPulses = 0;
     interrupts();
 
-    rpm = calculateRPM(pulses, elapsed);
+    rpm = (pulses * 60.0) / pulsesPerRev;
+
     if (rpm < 5) rpm = 0;
-    lastTime = now;
   }
 }
 
@@ -499,7 +656,21 @@ void TaskLCD(void *pv) {
     }
 
     if (currentMode == MODE_NORMAL && wifiState == WIFI_CONNECTED) {
-      lcdNormal();
+
+      if (millis() - lastLCDSwitch >= 5000) {
+        lastLCDSwitch = millis();
+        lcdPage = (lcdPage + 1) % 3;
+      }
+
+      // update sensor
+      suhu = bacaSuhu();
+      soil = bacaSoilMoisture();
+      ph = bacaPH();
+      gasPPM = bacaAsapPPM();
+
+      if (lcdPage == 0) lcdNormal();
+      else if (lcdPage == 1) lcdSensorPage();
+      else if (lcdPage == 2) lcdKematanganPage();
     }
 
     vTaskDelay(pdMS_TO_TICKS(300));
@@ -531,10 +702,18 @@ void TaskButton(void *pv) {
         uint32_t pressDuration = millis() - btnPressStart;
 
         // SHORT PRESS → REQUEST KIRIM DATA
-        if (pressDuration >= BTN_SHORT_PRESS_MS && pressDuration < BTN_LONG_PRESS_MS && currentMode == MODE_NORMAL && loadcellConnected) {
-          Serial.println("Request kirim data berat");
-          weightToSend = weightKg;
-          sendWeightRequest = true;
+        if (pressDuration >= BTN_SHORT_PRESS_MS && pressDuration < BTN_LONG_PRESS_MS && currentMode == MODE_NORMAL) {
+
+          if (loadcellConnected) {
+            weightToSend = weightKg;
+            sendWeightRequest = true;
+          } else {
+            lcdMessageInstant("LOADCELL", "TIDAK TERHUBUNG");
+            buzzerRequest = BUZZ_BEEP3;
+
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            currentMode = MODE_NORMAL;
+          }
         }
       }
 
@@ -547,31 +726,36 @@ void TaskButton(void *pv) {
 }
 
 void TaskMachine(void *pv) {
-  static bool lastMachineStateLocal = false;
-
   for (;;) {
-    bool btnState = digitalRead(BTN_2);
+    bool prevState = machineOn;
 
-    // === TOGGLE DARI TOMBOL ===
-    if (btn2LastState == HIGH && btnState == LOW) {
-      if (currentMode == MODE_NORMAL && loadcellConnected) {
-        machineOn = !machineOn;
-      }
+    // === EKSEKUSI COMMAND ===
+    if (pendingCommand != CMD_NONE && currentMode == MODE_NORMAL) {
+
+      machineOn = requestedState;
+      machineStateShadow = machineOn;
+      pendingCommand = CMD_NONE;
+
+      Serial.print("[MACHINE] SET = ");
+      Serial.println(machineOn ? "ON" : "OFF");
+    }
+
+    // === TOMBOL FISIK ===
+    bool btnState = digitalRead(BTN_2);
+    if (btn2LastState == HIGH && btnState == LOW && currentMode == MODE_NORMAL) {
+      machineOn = !machineOn;
+      machineStateShadow = machineOn;
+      Serial.println("[BUTTON] TOGGLE");
     }
     btn2LastState = btnState;
 
-    // === INTERLOCK (MENANG MUTLAK) ===
-    if (currentMode != MODE_NORMAL || !loadcellConnected) {
-      machineOn = false;
-    }
-
-    // === STATUS MESIN BERUBAH → BEEP 1x ===
-    if (machineOn != lastMachineStateLocal) {
-      lastMachineStateLocal = machineOn;
-      buzzerRequest = BUZZ_BEEP;
-    }
-
     digitalWrite(RELAY_PIN, machineOn ? LOW : HIGH);
+
+    if (machineOn != prevState) {
+      buzzerRequest = BUZZ_BEEP;  // 1 kali beep
+      Serial.println("[BUZZER] Machine state changed");
+    }
+
     vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
@@ -621,11 +805,33 @@ void TaskSendRPM(void *pv) {
 
 void TaskSendStatus(void *pv) {
   for (;;) {
-    // ===== LOADCELL =====
-    if (loadcellConnected != lastLoadcellStatus) {
-      lastLoadcellStatus = loadcellConnected;
+    if (!startupStatusSent && WiFi.status() == WL_CONNECTED) {
 
-      int value = loadcellConnected ? 1 : 0;
+      resetRemoteButtonStart();
+
+      machineOn = false;
+      lastMachineStatus = false;
+
+      bool ok = sendStatusToAPI(
+        API_STATUS_PENCACAH,
+        "status_pencacah",
+        0);
+
+      Serial.print("Startup Status Pencacah -> 0 | ");
+      Serial.println(ok ? "OK" : "GAGAL");
+
+      if (ok) {
+        startupStatusSent = true;
+        startupSyncDone = true;
+      }
+    }
+
+    if (WiFi.status() == WL_CONNECTED && loadcellState != LC_UNKNOWN && loadcellState != lastSentLoadcellState) {
+
+      lastSentLoadcellState = loadcellState;
+
+      int value = (loadcellState == LC_CONNECTED) ? 1 : 0;
+
       bool ok = sendStatusToAPI(
         API_STATUS_LOADCELL,
         "status_loadcell",
@@ -637,8 +843,7 @@ void TaskSendStatus(void *pv) {
       Serial.println(ok ? "OK" : "GAGAL");
     }
 
-    // ===== MESIN / PENCACAH =====
-    if (machineOn != lastMachineStatus) {
+    if (startupStatusSent && machineOn != lastMachineStatus) {
       lastMachineStatus = machineOn;
 
       int value = machineOn ? 1 : 0;
@@ -657,33 +862,55 @@ void TaskSendStatus(void *pv) {
   }
 }
 
-void TaskRemoteControl(void *pv) {
+void TaskSendSensor(void *pv) {
   for (;;) {
-    // TUNGGU SAMPAI STARTUP SELESAI
-    if (!startupSyncDone) {
+    bool ok = sendSensorDataToAPI();
+
+    Serial.print("Sensor API: ");
+    Serial.println(ok ? "OK" : "GAGAL");
+
+    // interval kirim data sensor (misal tiap 5 detik)
+    vTaskDelay(pdMS_TO_TICKS(5000));
+  }
+}
+
+void TaskRemoteControl(void *pv) {
+  static bool lastCmdProcessed = false;
+
+  for (;;) {
+
+    if (!startupSyncDone || WiFi.status() != WL_CONNECTED) {
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
 
-    int buttonStart;
+    int cmd = 0;
+    bool ok = fetchButtonStart(cmd);
 
-    if (fetchButtonStart(buttonStart)) {
+    if (ok && currentMode == MODE_NORMAL) {
 
-      // hanya proses jika nilainya berubah
-      if (buttonStart != lastButtonStart) {
-        lastButtonStart = buttonStart;
+      if (cmd == 1 && !lastCmdProcessed) {
 
-        Serial.print("Remote button_start = ");
-        Serial.println(buttonStart);
+        requestedState = !machineStateShadow;
+        machineStateShadow = requestedState;  // 🔴 KUNCI
+        pendingCommand = CMD_REMOTE;
+        lastCmdProcessed = true;
 
-        if (currentMode == MODE_NORMAL && loadcellConnected) {
-          machineOn = (buttonStart == 1);
-          btn2LastState = digitalRead(BTN_2);
-        }
+        Serial.print("[REMOTE] TOGGLE -> ");
+        Serial.println(requestedState ? "ON" : "OFF");
+
+        HTTPClient http;
+        http.begin(API_CONSUME_AKSI);
+        http.POST("");
+        http.end();
+      }
+
+      if (cmd == 0) {
+        lastCmdProcessed = false;
       }
     }
-    // polling interval
-    vTaskDelay(pdMS_TO_TICKS(500));
+
+    vTaskDelay(pdMS_TO_TICKS(300));
   }
 }
 
@@ -783,13 +1010,13 @@ void setup() {
     wifiState = WIFI_CONNECTING;
   }
 
+  forceInitialState();
   createTasks();
   connectWiFiWithLCD();
-  forceInitialState();
 }
 
 void loop() {
   esp_task_wdt_reset();
   wifiPortal.handleClient();
-  delay(2);  // WAJIB untuk WiFi stack
+  delay(2);
 }
